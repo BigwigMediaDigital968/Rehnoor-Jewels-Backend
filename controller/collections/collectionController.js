@@ -64,7 +64,8 @@ const getPublicCollectionByIdOrSlug = async (req, res) => {
       match: { isActive: true },
       select:
         "name slug subtitle images price originalPrice tag rating reviewCount sizes category purity ourPromise",
-      options: { sort: { sortOrder: 1 } },
+      // No sort: populate keeps the order of collection.products, which is the
+      // display order set by the admin (position / drag and drop).
     });
 
     // ✅ Handle null FIRST
