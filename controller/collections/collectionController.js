@@ -1,5 +1,6 @@
 const Collection = require("../../model/collection/collectionModel");
 const Product = require("../../model/products/productModel");
+const { sortCollectionProducts } = require("../../utils/collectionSort");
 
 const isMongoId = (str) => /^[a-f\d]{24}$/i.test(str);
 
@@ -63,9 +64,9 @@ const getPublicCollectionByIdOrSlug = async (req, res) => {
       path: "products",
       match: { isActive: true },
       select:
-        "name slug subtitle images price originalPrice tag rating reviewCount sizes category purity ourPromise",
-      // No sort: populate keeps the order of collection.products, which is the
-      // display order set by the admin (position / drag and drop).
+        "name slug subtitle images price originalPrice tag rating reviewCount sizes category purity ourPromise createdAt",
+      // No sort here: populate keeps the order of collection.products (the
+      // admin's manual order). The chosen productSort is applied below.
     });
 
     // ✅ Handle null FIRST
@@ -81,6 +82,13 @@ const getPublicCollectionByIdOrSlug = async (req, res) => {
 
     // ✅ Safe parsing
     doc.seoKeywords = safeParseArray(doc.seoKeywords);
+
+    // ✅ Apply the collection's sort mode (manual keeps the admin's order)
+    doc.products = sortCollectionProducts(
+      (doc.products || []).filter(Boolean),
+      doc.productSort,
+      (collection.products || []).map((p) => p._id ?? p),
+    );
 
     return res.status(200).json({ success: true, data: doc });
   } catch (error) {
@@ -144,7 +152,7 @@ const adminGetCollectionByIdOrSlug = async (req, res) => {
 
     const collection = await Collection.findOne(filter).populate(
       "products",
-      "name slug price isActive tag rating images",
+      "name slug price isActive tag rating images createdAt",
     );
     if (!collection) {
       return res

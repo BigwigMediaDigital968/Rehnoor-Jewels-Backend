@@ -1,5 +1,6 @@
 const Product = require("../../model/products/productModel");
 const Collection = require("../../model/collection/collectionModel");
+const { sortCollectionProducts } = require("../../utils/collectionSort");
 const ExcelJS = require("exceljs");
 const {
   syncProductToShiprocket,
@@ -246,9 +247,9 @@ const getPublicProducts = async (req, res) => {
 
     const filter = { isActive: true };
 
-    // When listing a collection with no explicit sort, honour the display
-    // order the admin set (position in Collection.products[]).
-    let collectionOrder = null;
+    // When listing a collection with no explicit sort, honour the collection's
+    // own ordering (manual drag & drop order, newest, name, price, …).
+    let collectionOrder = null; // { mode, ids }
 
     if (collection) {
       const colDoc = await Collection.findOne({ slug: collection }).lean();
@@ -261,9 +262,10 @@ const getPublicProducts = async (req, res) => {
       }
       filter.collection = colDoc._id;
       if (!req.query.sort) {
-        collectionOrder = new Map(
-          (colDoc.products || []).map((id, i) => [String(id), i]),
-        );
+        collectionOrder = {
+          mode: colDoc.productSort || "manual",
+          ids: colDoc.products || [],
+        };
       }
     }
 
@@ -335,16 +337,18 @@ const getPublicProducts = async (req, res) => {
       products = result[0].data;
       total = result[0].totalCount[0]?.count || 0;
     } else if (collectionOrder) {
-      // Fetch the whole (small) collection, order it by the admin-defined
-      // position, then paginate in memory. Unlisted products go last.
+      // Fetch the whole (small) collection, order it with the collection's
+      // sort mode, then paginate in memory.
       const all = await Product.find(filter)
         .select("-specifications -seoTitle -seoDescription -seoKeywords")
-        .populate("collection", "name slug label")
-        .sort("sortOrder");
-      const pos = (p) => collectionOrder.get(String(p._id)) ?? Infinity;
-      all.sort((a, b) => pos(a) - pos(b));
-      total = all.length;
-      products = all.slice(skip, skip + +limit);
+        .populate("collection", "name slug label");
+      const sorted = sortCollectionProducts(
+        all,
+        collectionOrder.mode,
+        collectionOrder.ids,
+      );
+      total = sorted.length;
+      products = sorted.slice(skip, skip + +limit);
     } else {
       [products, total] = await Promise.all([
         Product.find(filter)

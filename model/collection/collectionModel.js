@@ -79,6 +79,21 @@ const collectionSchema = new mongoose.Schema(
       },
     ],
 
+    // How products are ordered on the storefront. "manual" = drag & drop order.
+    productSort: {
+      type: String,
+      enum: [
+        "manual",
+        "created-desc",
+        "created-asc",
+        "name-asc",
+        "name-desc",
+        "price-asc",
+        "price-desc",
+      ],
+      default: "manual",
+    },
+
     // ─── Admin control ────────────────────────────────────────────
     isActive: {
       type: Boolean,
