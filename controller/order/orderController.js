@@ -671,7 +671,7 @@ const adminGetOrderStats = async (req, res) => {
         : { $in: NET_PAYMENT_STATUSES },
     };
 
-    const [statusBreakdown, revenueStats, periodStats, netStats] =
+    const [statusBreakdown, revenueStats, periodStats, netStats, allOrdersStats] =
       await Promise.all([
       // Status breakdown honoring overall active filters
       Order.aggregate([
@@ -721,6 +721,21 @@ const adminGetOrderStats = async (req, res) => {
           },
         },
       ]),
+
+      // All-orders gross ("incoming business"): honours every active filter
+      // (period, dates, search, status, payment, source…) but does NOT restrict
+      // to valid statuses, so failed / cancelled / returned / refunded orders
+      // are counted at their full amount (no refund deduction)
+      Order.aggregate([
+        { $match: baseMatch },
+        {
+          $group: {
+            _id: null,
+            total: { $sum: "$pricing.total" },
+            orders: { $sum: 1 },
+          },
+        },
+      ]),
     ]);
 
     // Format status breakdown map
@@ -743,6 +758,11 @@ const adminGetOrderStats = async (req, res) => {
         grossRevenue: {
           total: revenueStats[0]?.totalRevenue || 0,
           paidOrders: revenueStats[0]?.totalOrders || 0,
+        },
+        // Incoming business: all statuses within active filters, no refund deduction
+        allOrdersGrossRevenue: {
+          total: allOrdersStats[0]?.total || 0,
+          orders: allOrdersStats[0]?.orders || 0,
         },
         netRevenue: {
           total: netStats[0]?.net || 0,
