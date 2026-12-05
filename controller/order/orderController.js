@@ -8,6 +8,10 @@ const {
 } = require("../../controller/coupon/couponController");
 const { recordCouponUsage } = require("../../services/coupon/couponUsage");
 const { prepaidDiscountFor } = require("../../config/prepaid");
+
+// Keep in sync with Rehnoor-Jewels-Frontend/app/lib/checkoutTotals.ts
+const FREE_SHIPPING_THRESHOLD = 1000; // free shipping from ₹1000 (after discounts)
+const SHIPPING_CHARGE = 129;
 // const sendAdminWhatsApp = require("../../services/mail/sendAdminWhatsApp.js");
 const dispatchOrderNotifications = require("../../services/notification/dispatchOrderNotifications");
 
@@ -264,7 +268,9 @@ const placeOrder = async (req, res) => {
 
     let subtotal = orderItems.reduce((sum, i) => sum + i.lineTotal, 0);
     let totalItemCount = orderItems.reduce((sum, i) => sum + i.quantity, 0);
-    let shippingCharge = subtotal >= 999 ? 0 : 129; // Free shipping for orders ₹999 and above
+    // Shipping is decided after the coupon (see below): free only when the
+    // order value AFTER discounts/offers is ₹1000 or more.
+    let freeShippingCoupon = false;
 
     // ── Coupon validation ──────────────────────────────────────────────────
     let couponSnapshot = null;
@@ -318,7 +324,7 @@ const placeOrder = async (req, res) => {
       }
 
       if (couponDoc.discountType === "free_shipping") {
-        shippingCharge = 0;
+        freeShippingCoupon = true;
       } else {
         discountAmount = validation.discountAmount;
       }
@@ -331,6 +337,14 @@ const placeOrder = async (req, res) => {
         discountAmount,
       };
     }
+
+    // ── Shipping: charged whenever the discounted order value is below ₹1000
+    // (coupon, Buy X Get Y, any offer). Only a free_shipping coupon waives it.
+    const discountedValue = subtotal - discountAmount;
+    const shippingCharge =
+      freeShippingCoupon || discountedValue >= FREE_SHIPPING_THRESHOLD
+        ? 0
+        : SHIPPING_CHARGE;
 
     // Prepaid offer: online payments get a flat discount on top of any coupon
     const prepaidDiscount =
