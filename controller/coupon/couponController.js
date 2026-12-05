@@ -429,8 +429,11 @@ exports.getAvailableOffers = asyncHandler(async (req, res) => {
     const prods = (c.applicableProducts || []).map(String);
     const cols = (c.applicableCollections || []).map(String);
     if (!prods.length && !cols.length) return true; // storewide
-    if (prods.length) return prods.includes(productId);
-    return (productCollections || []).some((id) => cols.includes(String(id)));
+    // eligible if the product is listed OR it's in a listed collection
+    return (
+      prods.includes(productId) ||
+      (productCollections || []).some((id) => cols.includes(String(id)))
+    );
   };
 
   const offers = coupons

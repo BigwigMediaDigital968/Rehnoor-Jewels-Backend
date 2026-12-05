@@ -225,9 +225,8 @@ couponSchema.set("toJSON", { virtuals: true });
 couponSchema.set("toObject", { virtuals: true });
 
 // ─── Product / collection whitelist ───────────────────────────────────────────
-// A cart item qualifies when its product is in applicableProducts, or — only
-// if no products are listed — when it belongs to one of applicableCollections.
-// No whitelist at all = every item qualifies.
+// A cart item qualifies when its product is in applicableProducts OR it
+// belongs to one of applicableCollections. No whitelist at all = every item.
 couponSchema.methods.whitelistInfo = function () {
   const productIds = (this.applicableProducts || []).map((id) => id.toString());
   const collectionIds = (this.applicableCollections || []).map((id) => id.toString());
@@ -369,11 +368,12 @@ couponSchema.methods.calculateDiscount = function ({
     if ((wl.hasProductWhitelist || wl.hasCollectionWhitelist) && items.length) {
       eligibleSubtotal = items.reduce((sum, item) => {
         const pid = item.productId?.toString();
-        const ok = wl.hasProductWhitelist
-          ? wl.productIds.includes(pid)
-          : (item.collectionIds || [])
+        const ok =
+          (wl.hasProductWhitelist && wl.productIds.includes(pid)) ||
+          (wl.hasCollectionWhitelist &&
+            (item.collectionIds || [])
               .map((id) => id.toString())
-              .some((id) => wl.collectionIds.includes(id));
+              .some((id) => wl.collectionIds.includes(id)));
         const price = itemPrice(item);
         return ok && Number.isFinite(price) ? sum + price * itemQty(item) : sum;
       }, 0);
@@ -430,15 +430,13 @@ couponSchema.methods.calculateDiscount = function ({
     items.forEach((item) => {
       const productId = item.productId?.toString();
 
-      // Products take exclusive priority: if applicableProducts has any
-      // entries, only match against those and ignore collections entirely.
-      // Collections are only consulted when no products are configured.
       const matchesProduct = hasProductWhitelist
         ? productIdStrs.includes(productId)
         : false;
 
+      // Product OR collection — either one makes the item eligible
       const matchingCollectionId =
-        !hasProductWhitelist && hasCollectionWhitelist
+        hasCollectionWhitelist
           ? item.collectionIds
               ?.map((id) => id.toString())
               .find((id) => collectionIdStrs.includes(id))
