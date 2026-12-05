@@ -1,15 +1,34 @@
 const axios = require("axios");
-const { getShiprocketToken, SR_BASE } = require("../../config/shiprocket");
+const {
+  getShiprocketToken,
+  invalidateShiprocketToken,
+  SR_BASE,
+} = require("../../config/shiprocket");
 
 async function srClient() {
   const token = await getShiprocketToken();
-  return axios.create({
+  const client = axios.create({
     baseURL: SR_BASE,
     headers: {
       Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
     },
   });
+
+  // Cached token rejected (401 token_expired / invalid) → log in again and
+  // retry the request once with the fresh token.
+  client.interceptors.response.use(undefined, async (err) => {
+    const cfg = err.config;
+    if (err.response?.status !== 401 || !cfg || cfg._srRetried) throw err;
+    cfg._srRetried = true;
+    await invalidateShiprocketToken();
+    const fresh = await getShiprocketToken();
+    client.defaults.headers.Authorization = `Bearer ${fresh}`;
+    cfg.headers = { ...cfg.headers, Authorization: `Bearer ${fresh}` };
+    return client.request(cfg);
+  });
+
+  return client;
 }
 
 async function createShipment(order) {

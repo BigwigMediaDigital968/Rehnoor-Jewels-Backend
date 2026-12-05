@@ -25,6 +25,19 @@ const verifyPayment = asyncHandler(async (req, res) => {
       .status(400)
       .json({ success: false, message: "Payment verification failed" });
 
+  // The signature only proves Razorpay order X was paid — make sure X is
+  // this order's Razorpay order, so a valid signature can't mark another
+  // order as paid.
+  const existing = await Order.findById(orderId);
+  if (!existing || existing.payment?.gatewayOrderId !== razorpay_order_id)
+    return res
+      .status(400)
+      .json({ success: false, message: "Payment verification failed" });
+
+  // Webhook may have confirmed it already — don't mark paid twice
+  if (existing.payment?.status === "paid")
+    return res.json({ success: true, order: existing });
+
   const order = await markOrderPaid(orderId, {
     paymentId: razorpay_payment_id,
     signature: razorpay_signature,

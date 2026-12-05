@@ -4,6 +4,12 @@ const ShiprocketToken = require("../model/ShiprocketToken");
 
 const SR_BASE = "https://apiv2.shiprocket.in/v1/external";
 
+// Drop the cached token, e.g. after Shiprocket answers 401 "token_expired"
+// (tokens can die before 23h: password change, re-issued API user, …).
+async function invalidateShiprocketToken() {
+  await ShiprocketToken.deleteMany({});
+}
+
 async function getShiprocketToken() {
   // Add this temporarily at the top of getShiprocketToken()
   console.log(
@@ -38,4 +44,4 @@ async function getShiprocketToken() {
   return data.token;
 }
 
-module.exports = { getShiprocketToken, SR_BASE };
+module.exports = { getShiprocketToken, invalidateShiprocketToken, SR_BASE };
