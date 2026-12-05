@@ -42,6 +42,10 @@ exports.createCoupon = asyncHandler(async (req, res) => {
     buyXGetY,
     tags,
     internalNote,
+    isAutoApply,
+    priority,
+    isPaused,
+    showInCart,
   } = req.body;
 
   // Validation
@@ -82,12 +86,16 @@ exports.createCoupon = asyncHandler(async (req, res) => {
     startsAt: startsAt ? new Date(startsAt) : new Date(),
     expiresAt: expiresAt ? new Date(expiresAt) : null,
     isActive: isActive !== undefined ? isActive : true,
+    isPaused: !!isPaused,
+    isAutoApply: !!isAutoApply,
+    priority: Number(priority) || 0,
+    showInCart: showInCart !== false,
     restrictions: restrictions || {},
     isStackable: isStackable || false,
     buyXGetY: buyXGetY || {},
     tags: tags || [],
     internalNote: internalNote || "",
-    createdBy: req.user?._id || null,
+    createdBy: req.user?.id || req.user?._id || null,
     applicableProducts: req.body.applicableProducts || [],
     applicableCollections: req.body.applicableCollections || [],
   });
@@ -110,13 +118,12 @@ exports.getAllCoupons = asyncHandler(async (req, res) => {
   } = req.query;
 
   const filter = {};
+  const and = []; // search and status both need $or, so combine via $and
 
   if (search) {
-    filter.$or = [
-      { code: { $regex: search, $options: "i" } },
-      { name: { $regex: search, $options: "i" } },
-      { tags: { $regex: search, $options: "i" } },
-    ];
+    const escaped = String(search).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const rx = { $regex: escaped, $options: "i" };
+    and.push({ $or: [{ code: rx }, { name: rx }, { tags: rx }] });
   }
 
   if (discountType) filter.discountType = discountType;
@@ -125,7 +132,7 @@ exports.getAllCoupons = asyncHandler(async (req, res) => {
   if (status === "active") {
     filter.isActive = true;
     filter.isPaused = false;
-    filter.$or = [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }];
+    and.push({ $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }] });
   } else if (status === "inactive") {
     filter.isActive = false;
   } else if (status === "paused") {
@@ -133,6 +140,8 @@ exports.getAllCoupons = asyncHandler(async (req, res) => {
   } else if (status === "expired") {
     filter.expiresAt = { $lte: new Date() };
   }
+
+  if (and.length) filter.$and = and;
 
   const skip = (Number(page) - 1) * Number(limit);
   const sort = { [sortBy]: sortOrder === "asc" ? 1 : -1 };
@@ -238,25 +247,16 @@ exports.pauseCoupon = asyncHandler(async (req, res) => {
 });
 
 // ── [DELETE] /api/admin/coupons/:id ───────────────────────────────────────────
-// Soft delete — just deactivate (orders hold coupon snapshots so never hard-delete)
+// Permanent delete. Past orders are unaffected: each order stores its own
+// copy of the coupon (code, type, discount) in order.coupon. Only this
+// coupon's usage log / analytics go with it. (To keep those, deactivate instead.)
 exports.deleteCoupon = asyncHandler(async (req, res) => {
   const coupon = await Coupon.findById(req.params.id);
   if (!coupon) return sendError(res, 404, "Coupon not found.");
 
-  // Hard delete only if never used
-  if (coupon.usageCount > 0) {
-    coupon.isActive = false;
-    coupon.isPaused = true;
-    await coupon.save();
-    return sendSuccess(
-      res,
-      {},
-      "Coupon deactivated (has usage history, not deleted).",
-    );
-  }
-
+  const code = coupon.code;
   await coupon.deleteOne();
-  return sendSuccess(res, {}, "Coupon deleted successfully.");
+  return sendSuccess(res, { code }, `Coupon ${code} deleted.`);
 });
 
 // ── [GET] /api/admin/coupons/:id/analytics ────────────────────────────────────
@@ -323,12 +323,13 @@ exports.bulkGenerateCoupons = asyncHandler(async (req, res) => {
   const generated = [];
   const errors = [];
 
+  const randomCode = () =>
+    `${prefix.toUpperCase()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
+
   for (let i = 0; i < count; i++) {
-    const randomSuffix = Math.random()
-      .toString(36)
-      .substring(2, 8)
-      .toUpperCase();
-    const code = `${prefix.toUpperCase()}-${randomSuffix}`;
+    // Retry a few times if the random code already exists
+    let code = randomCode();
+    for (let t = 0; t < 5 && (await Coupon.exists({ code })); t++) code = randomCode();
     try {
       const coupon = await Coupon.create({
         code,
@@ -340,7 +341,8 @@ exports.bulkGenerateCoupons = asyncHandler(async (req, res) => {
         usageLimitPerUser,
         expiresAt: expiresAt ? new Date(expiresAt) : null,
         tags,
-        createdBy: req.user?._id || null,
+        showInCart: false, // private single-use codes are never advertised
+        createdBy: req.user?.id || req.user?._id || null,
       });
       generated.push(coupon.code);
     } catch (err) {
@@ -393,6 +395,75 @@ async function buildItemsWithCollections(cartItems) {
 
 exports.buildItemsWithCollections = buildItemsWithCollections;
 
+// ── [GET] /api/coupons/available ─────────────────────────────────────────────
+// Offers to show customers in the cart drawer: live coupons the admin marked
+// "Show in cart drawer". Only display fields are returned — eligibility for a
+// specific cart is still decided by /validate when the customer applies one.
+exports.getAvailableOffers = asyncHandler(async (req, res) => {
+  const now = new Date();
+  const coupons = await Coupon.find({
+    showInCart: { $ne: false }, // older coupons without the field are listed
+    isActive: true,
+    // coupons meant for specific people are never advertised
+    "restrictions.emails.0": { $exists: false },
+    "restrictions.users.0": { $exists: false },
+    isPaused: false,
+    startsAt: { $lte: now },
+    $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
+  })
+    .select(
+      "code name description discountType discountValue maxDiscountAmount minOrderAmount minItemCount buyXGetY isAutoApply priority expiresAt usageLimitTotal usageCount restrictions.newCustomersOnly restrictions.existingCustomersOnly applicableProducts applicableCollections",
+    )
+    .sort({ priority: -1, createdAt: -1 })
+    .lean();
+
+  // ?productId=… → only offers this product qualifies for (product pages)
+  let productCollections = null;
+  const productId = req.query.productId ? String(req.query.productId) : null;
+  if (productId && /^[a-f\d]{24}$/i.test(productId)) {
+    const [withCols] = await buildItemsWithCollections([{ productId }]);
+    productCollections = withCols?.collectionIds || [];
+  }
+  const appliesToProduct = (c) => {
+    if (!productId) return true;
+    const prods = (c.applicableProducts || []).map(String);
+    const cols = (c.applicableCollections || []).map(String);
+    if (!prods.length && !cols.length) return true; // storewide
+    if (prods.length) return prods.includes(productId);
+    return (productCollections || []).some((id) => cols.includes(String(id)));
+  };
+
+  const offers = coupons
+    .filter((c) => c.usageLimitTotal == null || c.usageCount < c.usageLimitTotal)
+    .filter(appliesToProduct)
+    .map((c) => ({
+      code: c.code,
+      title: c.name,
+      description: c.description || "",
+      discountType: c.discountType,
+      discountValue: c.discountValue || 0,
+      maxDiscountAmount: c.maxDiscountAmount ?? null,
+      minOrderAmount: c.minOrderAmount || 0,
+      minItemCount: c.minItemCount || 0,
+      buyQuantity: c.buyXGetY?.buyQuantity || 0,
+      getQuantity: c.buyXGetY?.getQuantity || 0,
+      getDiscountPercent: c.buyXGetY?.getDiscountPercent || 100,
+      isAutoApply: !!c.isAutoApply,
+      expiresAt: c.expiresAt || null,
+      newCustomersOnly: !!c.restrictions?.newCustomersOnly,
+      existingCustomersOnly: !!c.restrictions?.existingCustomersOnly,
+      limitedToSelection:
+        (c.applicableProducts?.length || 0) + (c.applicableCollections?.length || 0) > 0,
+    }));
+
+  res.set("Cache-Control", "public, max-age=60");
+  // prepaidDiscount: ₹ off for paying online (0 = off) — drives storefront banners
+  return sendSuccess(res, {
+    offers,
+    prepaidDiscount: require("../../config/prepaid").getPrepaidDiscount(),
+  });
+});
+
 // ── [POST] /api/coupons/validate ─────────────────────────────────────────────
 // Validate a coupon code at checkout — does NOT increment usage count
 exports.validateCoupon = asyncHandler(async (req, res) => {
@@ -420,7 +491,11 @@ exports.validateCoupon = asyncHandler(async (req, res) => {
 
     // 2. Normalize items array and calculate absolute total items in cart
     const cartItems = Array.isArray(items) ? items : [];
-    const totalItemCount = cartItems.reduce((acc, item) => acc + (Number(item.quantity) || 1), 0);
+    // Storefront cart items carry `qty`; other callers may send `quantity`
+    const totalItemCount = cartItems.reduce(
+      (acc, item) => acc + (Number(item.quantity ?? item.qty) || 1),
+      0,
+    );
 
     // 3. Invoke calculation instance with the structured data array
     const itemsWithCollections = await buildItemsWithCollections(cartItems);
@@ -434,8 +509,6 @@ exports.validateCoupon = asyncHandler(async (req, res) => {
       isFirstOrder,
     });
 
-    console.log(result)
-
     if (!result.valid) return sendError(res, 400, result.message);
 
     return sendSuccess(res, {
@@ -448,6 +521,7 @@ exports.validateCoupon = asyncHandler(async (req, res) => {
         maxDiscountAmount: coupon.maxDiscountAmount,
       },
       discountAmount: result.discountAmount,
+      freeItems: result.freeItems || [],
       message: result.message,
     });
   } catch (error) {
@@ -458,7 +532,6 @@ exports.validateCoupon = asyncHandler(async (req, res) => {
 
 
 exports.getBestAutoApplyCoupon = asyncHandler( async (req, res) => {
-  console.log(" auto apply")
   try {
     const {
       items = [],
@@ -482,7 +555,6 @@ exports.getBestAutoApplyCoupon = asyncHandler( async (req, res) => {
       $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
     }).sort({ priority: -1 });
 
-    console.log("candidates", candidates);
  
     if (candidates.length === 0) {
       return res.json({ applied: false });
@@ -534,6 +606,7 @@ exports.getBestAutoApplyCoupon = asyncHandler( async (req, res) => {
       discountAmount: best.result.discountAmount,
       discountType: best.result.discountType,
       discountValue: best.coupon.discountValue,
+      freeItems: best.result.freeItems || [],
       message: best.result.message,
     });
   } catch (err) {
@@ -543,59 +616,6 @@ exports.getBestAutoApplyCoupon = asyncHandler( async (req, res) => {
 });
 
 
-// ── [POST] /api/coupons/apply ─────────────────────────────────────────────────
-// Called when order is confirmed — increments usageCount and logs the redemption
-// This should be called from your order creation flow, not standalone
-exports.applyCouponToOrder = async ({
-  code,
-  subtotal,
-  itemCount,
-  email,
-  userId,
-  orderId,
-  orderTotal,
-}) => {
-  if (!code) return null;
-
-  const coupon = await Coupon.findOne({ code: code.toUpperCase().trim() });
-  if (!coupon) return null;
-
-  let isFirstOrder = false;
-  if (email) {
-    const prevOrders = await Order.countDocuments({
-      customerEmail: email.toLowerCase(),
-      status: { $nin: ["cancelled", "failed"] },
-      _id: { $ne: orderId }, // exclude current order
-    });
-    isFirstOrder = prevOrders === 0;
-  }
-
-  const result = coupon.calculateDiscount({
-    subtotal: Number(subtotal),
-    itemCount: Number(itemCount) || 1,
-    userEmail: email || null,
-    userId: userId || null,
-    isFirstOrder,
-  });
-
-  if (!result.valid) return null;
-
-  // Increment usage and log
-  coupon.usageCount += 1;
-  coupon.usageLogs.push({
-    order: orderId || null,
-    user: userId || null,
-    email: email?.toLowerCase() || "",
-    discountAmount: result.discountAmount,
-    orderTotal: orderTotal || subtotal,
-  });
-
-  await coupon.save();
-
-  return {
-    code: coupon.code,
-    discountType: coupon.discountType,
-    discountValue: coupon.discountValue,
-    discountAmount: result.discountAmount,
-  };
-};
+// Coupon usage (usageCount + usage log) is recorded by
+// services/coupon/couponUsage.js → recordCouponUsage(order), called when a COD
+// order is placed or a prepaid order's payment is confirmed.

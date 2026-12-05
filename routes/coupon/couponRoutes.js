@@ -2,13 +2,9 @@ const express = require("express");
 const router = express.Router();
 const couponController = require("../../controller/coupon/couponController");
 
-// ── Middleware imports (adjust paths to your project) ─────────────────────────
-// const { protect } = require("../../middleware/authMiddleware");
-// const { adminOnly } = require("../../middleware/roleMiddleware");
-
-// Placeholder wrappers — replace with your actual auth middleware
-const protect = (req, res, next) => next(); // requires logged-in user
-const adminOnly = (req, res, next) => next(); // requires admin role
+// Admin routes need a valid admin JWT (Authorization: Bearer <token>).
+// These were placeholder pass-throughs before, leaving coupon CRUD open to anyone.
+const { protect, adminOnly } = require("../../middleware/Authmiddleware");
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ADMIN ROUTES — /api/admin/coupons
@@ -64,6 +60,9 @@ couponAdminRouter.get(
 // PUBLIC ROUTES — /api/coupons
 // ─────────────────────────────────────────────────────────────────────────────
 const couponPublicRouter = express.Router();
+
+// Offers listed in the cart drawer (admin-marked "Show in cart drawer")
+couponPublicRouter.get("/available", couponController.getAvailableOffers);
 
 // Validate at checkout (no auth required, does NOT increment usage)
 couponPublicRouter.post("/validate", couponController.validateCoupon);

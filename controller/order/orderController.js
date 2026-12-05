@@ -4,8 +4,10 @@ const Product = require("../../model/products/productModel");
 const { createOrder } = require("../../services/order/orderService");
 const { markCodPaidOnDelivery } = require("../../services/payment/codService");
 const {
-  applyCouponToOrder,
+  buildItemsWithCollections,
 } = require("../../controller/coupon/couponController");
+const { recordCouponUsage } = require("../../services/coupon/couponUsage");
+const { prepaidDiscountFor } = require("../../config/prepaid");
 // const sendAdminWhatsApp = require("../../services/mail/sendAdminWhatsApp.js");
 const dispatchOrderNotifications = require("../../services/notification/dispatchOrderNotifications");
 
@@ -287,11 +289,23 @@ const placeOrder = async (req, res) => {
         status: { $nin: ["cancelled", "failed"] },
       });
 
+      // Pass the real items: product/collection limits and Buy X Get Y
+      // need them (without items every BOGO coupon was rejected here).
+      const couponItems = await buildItemsWithCollections(
+        orderItems.map((i) => ({
+          productId: i.product,
+          variantId: i.variant?.variantId || null,
+          price: i.unitPrice,
+          quantity: i.quantity,
+        })),
+      );
+
       const validation = couponDoc.calculateDiscount({
         subtotal,
         itemCount: totalItemCount,
+        items: couponItems,
         userEmail: customerEmail,
-        userId: req.user?._id || null,
+        userId: req.user?.id || req.user?._id || null,
         isFirstOrder: prevOrderCount === 0,
       });
 
@@ -318,7 +332,16 @@ const placeOrder = async (req, res) => {
       };
     }
 
-    const total = Math.max(0, subtotal + shippingCharge - discountAmount);
+    // Prepaid offer: online payments get a flat discount on top of any coupon
+    const prepaidDiscount =
+      paymentMethod === "razorpay"
+        ? prepaidDiscountFor(subtotal + shippingCharge - discountAmount)
+        : 0;
+
+    const total = Math.max(
+      0,
+      subtotal + shippingCharge - discountAmount - prepaidDiscount,
+    );
 
     const { order, razorpayOrderId } = await createOrder({
       customerName,
@@ -331,7 +354,8 @@ const placeOrder = async (req, res) => {
       pricing: {
         subtotal,
         shippingCharge,
-        discountAmount,
+        discountAmount: discountAmount + prepaidDiscount, // all discounts
+        prepaidDiscount, // part of discountAmount
         taxAmount: 0,
         total,
       },
@@ -345,24 +369,11 @@ const placeOrder = async (req, res) => {
       userAgent: req.headers["user-agent"] || "",
     });
 
-    // Commit coupon usage after order exists
-    if (couponSnapshot?.code) {
-      try {
-        await applyCouponToOrder({
-          code: couponSnapshot.code,
-          subtotal,
-          itemCount: totalItemCount,
-          email: customerEmail,
-          userId: req.user?._id || null,
-          orderId: order._id,
-          orderTotal: total,
-        });
-      } catch (couponErr) {
-        console.error(
-          `[Coupon] Usage commit failed for ${order.orderNumber}:`,
-          couponErr.message,
-        );
-      }
+    // Coupon usage: COD counts now (order is confirmed). Prepaid counts only
+    // once payment is confirmed (markOrderPaid / Razorpay webhook), so an
+    // abandoned or failed payment never uses up the customer's coupon.
+    if (couponSnapshot?.code && paymentMethod === "cod") {
+      await recordCouponUsage(order);
     }
 
     // COD orders are confirmed immediately. Prepaid orders notify from
@@ -383,6 +394,7 @@ const placeOrder = async (req, res) => {
           subtotal: order.pricing.subtotal,
           shippingCharge: order.pricing.shippingCharge,
           discountAmount: order.pricing.discountAmount,
+          prepaidDiscount: order.pricing.prepaidDiscount || 0,
           total: order.pricing.total,
         },
         coupon: couponSnapshot

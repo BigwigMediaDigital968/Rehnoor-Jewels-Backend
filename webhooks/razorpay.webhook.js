@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const { recordCouponUsage } = require("../services/coupon/couponUsage");
 const Order = require("../model/Order/orderModel");
 const { sendPaymentCancelMail } = require("../services/notification/orderMail");
 const dispatchOrderNotifications = require("../services/notification/dispatchOrderNotifications");
@@ -41,6 +42,9 @@ async function razorpayWebhook(req, res) {
         });
         await order.save();
       }
+
+      // Idempotent: no-op if verify already recorded it
+      await recordCouponUsage(order);
 
       // Runs unconditionally — previously this sat inside the "not yet paid"
       // branch, so whenever verify won the race the customer got nothing.

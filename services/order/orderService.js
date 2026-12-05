@@ -2,6 +2,7 @@ const Order = require("../../model/Order/orderModel");
 const { createRazorpayOrder } = require("../payment/razorpayService");
 const { buildCodPaymentRecord } = require("../payment/codService");
 const { createShipment } = require("../shipping/shiprocketService");
+const { recordCouponUsage } = require("../coupon/couponUsage");
 const dispatchOrderNotifications = require("../notification/dispatchOrderNotifications");
 
 // Centralised order creation — used by website checkout AND admin panel
@@ -103,6 +104,9 @@ async function markOrderPaid(
   });
 
   await order.save();
+
+  // Payment confirmed → now the coupon counts as used (idempotent per order)
+  await recordCouponUsage(order);
 
   // This runs from the frontend verify call, which almost always beats the
   // Razorpay webhook. Notifications must fire here too — the webhook's own

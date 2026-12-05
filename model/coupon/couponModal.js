@@ -149,6 +149,12 @@ const couponSchema = new mongoose.Schema(
     // directly comparable.
     priority: { type: Number, default: 0 },
 
+    // Listed to customers in the cart drawer's "Offers" panel (like a
+    // fast-checkout offer list). On by default; bulk-generated single-use
+    // codes are created with it off, and email/user-restricted coupons are
+    // never listed regardless.
+    showInCart: { type: Boolean, default: true },
+
     // ── Restrictions ─────────────────────────────────────────────────────────
     restrictions: { type: RestrictionSchema, default: () => ({}) },
 
@@ -217,6 +223,24 @@ couponSchema.virtual("isValid").get(function () {
 
 couponSchema.set("toJSON", { virtuals: true });
 couponSchema.set("toObject", { virtuals: true });
+
+// ─── Product / collection whitelist ───────────────────────────────────────────
+// A cart item qualifies when its product is in applicableProducts, or — only
+// if no products are listed — when it belongs to one of applicableCollections.
+// No whitelist at all = every item qualifies.
+couponSchema.methods.whitelistInfo = function () {
+  const productIds = (this.applicableProducts || []).map((id) => id.toString());
+  const collectionIds = (this.applicableCollections || []).map((id) => id.toString());
+  return {
+    productIds,
+    collectionIds,
+    hasProductWhitelist: productIds.length > 0,
+    hasCollectionWhitelist: collectionIds.length > 0,
+  };
+};
+
+const itemQty = (item) => Number(item.quantity ?? item.qty) || 1;
+const itemPrice = (item) => Number(item.price ?? item.priceNum);
 
 // ─── Instance method: calculate discount for a given cart ─────────────────────
 /**
@@ -335,11 +359,37 @@ couponSchema.methods.calculateDiscount = function ({
 
   // ── Calculate discount ───────────────────────────────────────
   let discountAmount = 0;
+  let freeItems = []; // buy_x_get_y: which units were discounted
+
+  // Flat / percent: when the coupon is limited to products or collections,
+  // the discount applies to those items only (min order still uses the cart).
+  let eligibleSubtotal = subtotal;
+  if (["flat", "percent"].includes(this.discountType)) {
+    const wl = this.whitelistInfo();
+    if ((wl.hasProductWhitelist || wl.hasCollectionWhitelist) && items.length) {
+      eligibleSubtotal = items.reduce((sum, item) => {
+        const pid = item.productId?.toString();
+        const ok = wl.hasProductWhitelist
+          ? wl.productIds.includes(pid)
+          : (item.collectionIds || [])
+              .map((id) => id.toString())
+              .some((id) => wl.collectionIds.includes(id));
+        const price = itemPrice(item);
+        return ok && Number.isFinite(price) ? sum + price * itemQty(item) : sum;
+      }, 0);
+      if (eligibleSubtotal <= 0)
+        return {
+          valid: false,
+          discountAmount: 0,
+          message: "This coupon doesn't apply to the items in your cart.",
+        };
+    }
+  }
 
   if (this.discountType === "flat") {
-    discountAmount = Math.min(this.discountValue, subtotal);
+    discountAmount = Math.min(this.discountValue, eligibleSubtotal);
   } else if (this.discountType === "percent") {
-    discountAmount = (subtotal * this.discountValue) / 100;
+    discountAmount = (eligibleSubtotal * this.discountValue) / 100;
     if (this.maxDiscountAmount) {
       discountAmount = Math.min(discountAmount, this.maxDiscountAmount);
     }
@@ -400,32 +450,28 @@ couponSchema.methods.calculateDiscount = function ({
         return;
       }
 
-      // Product match takes priority over collection match — more specific.
-      // When NO whitelist is configured at all, the coupon is storewide —
-      // every qualifying item goes into one shared group, not split by product.
-      const noWhitelistConfigured = !hasProductWhitelist && !hasCollectionWhitelist;
-      const groupKey = matchesProduct
-        ? `product:${productId}`
-        : matchesCollection
-          ? `collection:${matchingCollectionId}`
-          : noWhitelistConfigured
-            ? "storewide"
-            : `product:${productId}`;
+      // Mix & match: every qualifying unit (from the whitelisted products /
+      // collections, or anything when there's no whitelist) goes into ONE
+      // shared pool, so "Buy 2 Get 1" works across different pieces. Each
+      // unit is still counted once. (Previously each product/collection was
+      // its own pool, so a coupon listing all products needed 3 of the SAME
+      // product to qualify.)
+      const groupKey = "eligible";
 
       // Cart items use `priceNum`/`qty` in this app; fall back to
       // `price`/`quantity` in case a different caller passes those instead.
-      const qty = Number(item.quantity ?? item.qty) || 1;
-      const price = Number(item.price ?? item.priceNum);
+      const qty = itemQty(item);
+      const price = itemPrice(item);
       if (!Number.isFinite(price)) return; // skip malformed items rather than poisoning the group with NaN
 
       if (!groups.has(groupKey)) groups.set(groupKey, []);
       const bucket = groups.get(groupKey);
-      for (let i = 0; i < qty; i++) bucket.push(price);
+      for (let i = 0; i < qty; i++) bucket.push({ price, productId, variantId: item.variantId?.toString?.() || item.variant?.variantId?.toString?.() || null });
     });
 
     // 2. Rough gate — total qualifying pieces across all groups
     const qualifyingItemCount = Array.from(groups.values()).reduce(
-      (acc, prices) => acc + prices.length,
+      (acc, units) => acc + units.length,
       0,
     );
 
@@ -443,21 +489,30 @@ couponSchema.methods.calculateDiscount = function ({
     //    complete set of getQty items within that group gets discounted.
     let totalDiscountForBogo = 0;
     let anySetQualified = false; // tracks whether a real set formed, independent of the ₹ amount
-    for (const prices of groups.values()) {
-      prices.sort((a, b) => a - b);
-      const setsInGroup = Math.floor(prices.length / requiredTotalPerSet);
+    const freeMap = new Map(); // "productId|variantId" -> { productId, variantId, qty, discount }
+    for (const units of groups.values()) {
+      units.sort((a, b) => a.price - b.price);
+      const setsInGroup = Math.floor(units.length / requiredTotalPerSet);
       if (setsInGroup > 0) anySetQualified = true;
       const freeItemCount = setsInGroup * getQty;
       for (let i = 0; i < freeItemCount; i++) {
-        totalDiscountForBogo += prices[i] * (discountPct / 100);
+        const u = units[i];
+        const off = u.price * (discountPct / 100);
+        totalDiscountForBogo += off;
+        const key = `${u.productId}|${u.variantId || ""}`;
+        const cur = freeMap.get(key) || { productId: u.productId, variantId: u.variantId, qty: 0, discount: 0 };
+        cur.qty += 1;
+        cur.discount += off;
+        freeMap.set(key, cur);
       }
     }
+    freeItems = Array.from(freeMap.values());
 
     if (!anySetQualified) {
       return {
         valid: false,
         discountAmount: 0,
-        message: `Add ${requiredTotalPerSet} matching items from the same product or collection to qualify.`,
+        message: `Add ${requiredTotalPerSet} eligible items to qualify.`,
       };
     }
 
@@ -473,6 +528,7 @@ couponSchema.methods.calculateDiscount = function ({
     valid: true,
     discountAmount,
     discountType: this.discountType,
+    freeItems,
     message: `Coupon applied! You save ₹${discountAmount.toLocaleString("en-IN")}.`,
   };
 };
